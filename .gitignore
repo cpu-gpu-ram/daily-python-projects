@@ -9,3 +9,5 @@ venv/
 .env
 sims.json
 sims.csv
+asteroid_rush_highscore.txt
+.DS_Store
