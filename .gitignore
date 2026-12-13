@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.exe
+*.spec
+build/
+dist/
+.venv/
+venv/
+.env
+sims.json
+sims.csv
