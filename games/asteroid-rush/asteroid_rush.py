@@ -22,7 +22,11 @@ import pygame
 
 W, H = 960, 640
 FPS = 60
-HS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "asteroid_rush_highscore.txt")
+VERSION = "1.1"
+# Next to the .exe when packaged (PyInstaller unpacks the script into a temporary
+# folder that's wiped on exit), otherwise next to this file.
+_HERE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+HS_FILE = os.path.join(_HERE, "asteroid_rush_highscore.txt")
 
 BG = (8, 8, 20)
 CYAN = (80, 240, 255)
