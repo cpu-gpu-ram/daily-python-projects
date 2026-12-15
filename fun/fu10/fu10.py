@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Opens a bunch of terminal windows at once, each animating the middle finger.
 
+Version 1.2
+- Your own message: `python fu10.py 10 --message "happy birthday"`.
+- Windows land in random spots on the screen (turn off with --no-scatter).
+- A delay: `--delay 30` sets it off 30 seconds after you run it.
+
 Version 1.1
 - Pick how many windows: `python fu10.py 25`, or type a number when asked.
 - Windows: windows now open even when the file's path has spaces in it,
@@ -11,13 +16,14 @@ Version 1.1
 
 import argparse
 import os
+import random
 import shlex
 import shutil
 import subprocess
 import sys
 import time
 
-VERSION = "1.1"
+VERSION = "1.2"
 DEFAULT_WINDOWS = 10
 MAX_WINDOWS = 50
 
@@ -94,21 +100,37 @@ def animate(art: str, delay: float = 0.02) -> None:
         time.sleep(delay)
 
 
-def child() -> None:
+def boxed(text: str) -> str:
+    """Frame a custom message so it reads as a banner under the art."""
+    text = text.strip()[:60]
+    line = "+" + "-" * (len(text) + 2) + "+"
+    return f"\n{line}\n| {text} |\n{line}\n"
+
+
+def child(message: str = "") -> None:
     """Runs inside each spawned window."""
     os.system("cls" if os.name == "nt" else "clear")
-    animate(FINGER + MESSAGE)
+    animate(FINGER + (boxed(message) if message else MESSAGE))
     try:
         input("\n(press Enter to close)")
     except (EOFError, KeyboardInterrupt):
         pass
 
 
-def self_command() -> list:
+def self_command(message: str = "") -> list:
     """Command that re-runs this program in child mode."""
     if getattr(sys, "frozen", False):  # compiled with PyInstaller
-        return [sys.executable, "--child"]
-    return [sys.executable, os.path.abspath(__file__), "--child"]
+        cmd = [sys.executable, "--child"]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), "--child"]
+    if message:
+        cmd += ["--message", message]
+    return cmd
+
+
+def random_spot() -> tuple:
+    """A random top-left corner, kept clear of the screen's right and bottom edges."""
+    return random.randint(0, 900), random.randint(0, 500)
 
 
 def linux_terminal():
@@ -131,22 +153,37 @@ def linux_terminal():
     return None
 
 
-def spawn_one(cmd: list) -> None:
+def spawn_one(cmd: list, scatter: bool) -> None:
+    x, y = random_spot()
+
     if sys.platform == "win32":
         # A new console straight from Python: no shell, so no quoting to break.
-        subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        startup = None
+        if scatter:
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= 0x00000004  # STARTF_USEPOSITION
+            startup.dwX, startup.dwY = x, y
+        subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup)
         return
 
     if sys.platform == "darwin":
         shell_line = " ".join(shlex.quote(c) for c in cmd)
         applescript_line = shell_line.replace("\\", "\\\\").replace('"', '\\"')
         script = f'tell application "Terminal" to do script "{applescript_line}"'
+        if scatter:
+            script += f'\ntell application "Terminal" to set position of front window to {{{x}, {y}}}'
         subprocess.Popen(["osascript", "-e", script])
         return
 
     term = linux_terminal()
     if term is None:
         sys.exit("No supported terminal found. Install xterm, or any terminal listed in the README.")
+    name = os.path.basename(term[0])
+    if scatter and name in ("xterm", "x-terminal-emulator"):
+        term = [term[0], "-geometry", f"+{x}+{y}"] + term[1:]
+    elif scatter and name == "gnome-terminal":
+        term = [term[0], f"--geometry=80x30+{x}+{y}"] + term[1:]
+    # Other terminals pick their own spot; the windows still open.
     subprocess.Popen(term + cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -167,12 +204,15 @@ def ask_count() -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Open terminal windows that flip you off.")
     parser.add_argument("count", nargs="?", type=int, help=f"how many windows (1-{MAX_WINDOWS})")
+    parser.add_argument("--message", default="", help="your own text instead of the built-in message")
+    parser.add_argument("--delay", type=float, default=0, help="seconds to wait before the windows open")
+    parser.add_argument("--no-scatter", action="store_true", help="don't move windows to random spots")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"fu10 {VERSION}")
     args = parser.parse_args()
 
     if args.child:
-        child()
+        child(args.message)
         return
 
     count = args.count if args.count is not None else ask_count()
@@ -182,9 +222,13 @@ def main() -> None:
         print(f"Capped at {MAX_WINDOWS} so your computer survives.")
         count = MAX_WINDOWS
 
-    cmd = self_command()
+    if args.delay > 0:
+        print(f"Going off in {args.delay:g} seconds...")
+        time.sleep(args.delay)
+
+    cmd = self_command(args.message)
     for _ in range(count):
-        spawn_one(cmd)
+        spawn_one(cmd, scatter=not args.no_scatter)
         # A short gap stops some terminals (GNOME's especially) from merging
         # or dropping windows opened in the same instant.
         time.sleep(0.05)
