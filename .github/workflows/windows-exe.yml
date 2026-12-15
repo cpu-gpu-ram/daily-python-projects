@@ -1,0 +1,64 @@
+# Builds a Windows .exe for one project and attaches it to a GitHub release.
+#
+# Two ways to run it:
+#   - Push a tag named after the project and version, e.g.
+#       git tag py-shell-v3.0 && git push origin py-shell-v3.0
+#     The exe is attached to a release for that tag.
+#   - Actions tab > "Windows exe" > Run workflow, then pick the project.
+#     The exe is saved as a downloadable artifact on the run.
+name: Windows exe
+
+on:
+  push:
+    tags: ["fu10-v*", "py-shell-v*", "sim-tracker-v*", "asteroid-rush-v*"]
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Which project
+        type: choice
+        options: [fu10, py-shell, sim-tracker, asteroid-rush]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pick the project
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            project="${GITHUB_REF_NAME%-v*}"
+          else
+            project="${{ inputs.project }}"
+          fi
+          case "$project" in
+            fu10)          script=fun/fu10/fu10.py;                     extra="" ;;
+            py-shell)      script=tools/py-shell/py_shell.py;           extra="pyreadline3" ;;
+            sim-tracker)   script=tools/sim-tracker/sim_tracker.py;     extra="phonenumbers" ;;
+            asteroid-rush) script=games/asteroid-rush/asteroid_rush.py; extra="pygame-ce" ;;
+            *) echo "Unknown project $project"; exit 1 ;;
+          esac
+          echo "PROJECT=$project" >> "$GITHUB_ENV"
+          echo "SCRIPT=$script" >> "$GITHUB_ENV"
+          echo "EXTRA=$extra" >> "$GITHUB_ENV"
+      - name: Build
+        shell: bash
+        run: |
+          pip install pyinstaller $EXTRA
+          windowed=""
+          if [ "$PROJECT" = "asteroid-rush" ]; then windowed="--windowed"; fi
+          pyinstaller --onefile $windowed --name "$PROJECT" "$SCRIPT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PROJECT }}-exe
+          path: dist/${{ env.PROJECT }}.exe
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ env.PROJECT }}.exe

@@ -11,6 +11,20 @@ import shutil
 import time
 import datetime
 import zipfile
+import json
+
+# readline gives tab completion and up-arrow history. It's built into Python on
+# Linux and macOS; on Windows, `pip install pyreadline3` adds it.
+try:
+    import readline
+except ImportError:
+    readline = None
+
+DATA_DIR = pathlib.Path.home() / ".py_shell"
+HISTORY_FILE = DATA_DIR / "history"
+ALIAS_FILE = DATA_DIR / "aliases.json"
+TRASH_DIR = DATA_DIR / "trash"
+DATA_DIR.mkdir(exist_ok=True)
 
 #you like the assci art i used a text to art converter.
 print(r"""
@@ -20,7 +34,7 @@ print(r"""
  |  __/| |_| |_____|__) | | | |  __/ | |
  |_|    \__, |    |____/|_| |_|\___|_|_|
         |____|
-V2.3
+V3.0
 
 """)
 #greets the user
@@ -58,18 +72,76 @@ def mkdir(path =None):
     except FileExistsError:
         print(f"Directory {path} already exists.")
 
-#deletes an empty directory need to update so it can delete a full directory in one cmd
+#safety net: deleted things go to a recycle folder, and every delete or move can be undone
+
+undo_stack = []
+
+
+def confirm(question):
+    answer = input(f"{question} (y/n) ").strip().lower()
+    return answer.startswith('y')
+
+
+def to_trash(path):
+    """Move a file or folder into the recycle folder instead of deleting it."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    slot = TRASH_DIR / stamp
+    slot.mkdir(parents=True)
+    original = pathlib.Path(path).resolve()
+    shutil.move(str(original), str(slot / original.name))
+    undo_stack.append(('delete', str(original), str(slot / original.name)))
+
+
+def undo():
+    if not undo_stack:
+        print('Nothing to undo.')
+        return
+    action, original, now = undo_stack.pop()
+    if os.path.exists(original):
+        print(f"Can't undo: something is already at {original}.")
+        undo_stack.append((action, original, now))
+        return
+    shutil.move(now, original)
+    if action == 'delete':
+        print(f"Restored {original}.")
+    else:
+        print(f"Moved {now} back to {original}.")
+
+
+def trash():
+    items = sorted(TRASH_DIR.glob('*/*')) if TRASH_DIR.exists() else []
+    if not items:
+        print('The recycle folder is empty.')
+        return
+    for item in items:
+        print(f"{item.parent.name}  {item.name}")
+    print(f"{len(items)} item(s) in {TRASH_DIR}")
+
+
+def empty_trash():
+    if not TRASH_DIR.exists() or not any(TRASH_DIR.iterdir()):
+        print('The recycle folder is already empty.')
+        return
+    if confirm('Delete everything in the recycle folder for good?'):
+        shutil.rmtree(TRASH_DIR)
+        TRASH_DIR.mkdir()
+        undo_stack[:] = [u for u in undo_stack if u[0] != 'delete']
+        print('Recycle folder emptied.')
+
+#deletes a folder (full or empty) into the recycle folder, after asking
 
 def rmdir(path =None):
     if path is None:
         path = input("What's the name ?")
-    try:
-        os.rmdir(path)
-        print(f"Directory {path} removed.")
-    except FileNotFoundError:
+    if not os.path.isdir(path):
         print(f"Directory {path} not found.")
-    except OSError:
-        print(f"Directory {path} is not empty.")
+        return
+    count = sum(len(files) for _, _, files in os.walk(path))
+    if not confirm(f"Delete folder {path} ({count} file(s) inside)?"):
+        print('Cancelled.')
+        return
+    to_trash(path)
+    print(f"Directory {path} moved to the recycle folder. Type 'undo' to bring it back.")
 
 #copies file need to update for one cmd to copy
 
@@ -91,9 +163,10 @@ def mv(src =None, dst =None):
         dst = input("What the desintation ? (path/folder name)")
 
     try:
-        shutil.move(src, dst)
+        final = shutil.move(src, dst)
+        undo_stack.append(('move', str(pathlib.Path(src).resolve()), str(pathlib.Path(final).resolve())))
         print(f"File {src} moved to {dst}.")
-    except shutil.Error:
+    except (shutil.Error, FileNotFoundError):
         print(f"Failed to move {src} to {dst}.")
 
 #removes file need to update for one cmd to copy
@@ -102,24 +175,30 @@ def rm(path =None):
     if path is None:
         path = input("What's the name ?")
 
-    try:
-        os.remove(path)
-        print(f"File {path} removed.")
-    except FileNotFoundError:
+    if not os.path.isfile(path):
         print(f"File {path} not found.")
+        return
+    if not confirm(f"Delete {path}?"):
+        print('Cancelled.')
+        return
+    to_trash(path)
+    print(f"File {path} moved to the recycle folder. Type 'undo' to bring it back.")
 
 #repeats the users input until crash
 
 def yes():
-    usr_input = input()
-    while True:
-        print(usr_input)
+    usr_input = input("What should I repeat? (Ctrl+C stops it) ")
+    try:
+        while True:
+            print(usr_input)
+    except KeyboardInterrupt:
+        print("\nStopped.")
 
 
 #outputs uername
 
 def who_am_i():
-    print(f"User: {os.getlogin()}")
+    print(f"User: {getpass.getuser()}")
 
 #clears terminal
 
@@ -186,7 +265,10 @@ def fff():
 #command history
 
 def log():
-    print(history)
+    if not history:
+        print('No history yet.')
+    for number, line in enumerate(history[-50:], start=max(1, len(history) - 49)):
+        print(f"{number:>4}  {line}")
 
 #reads out files
 
@@ -239,10 +321,13 @@ def help():
     ls / list files / files       - list files in current directory
     cd / change directory         - change directory
     mkdir / make folder           - create new directory
-    rmdir / remove directory      - delete empty directory
     cp / copy                     - copy a file
     mv / move / rename            - move or rename a file
-    rm / remove / destroy         - delete a file
+    rm / remove / destroy         - delete a file (asks first, goes to recycle folder)
+    rmdir / remove folder         - delete a folder (asks first, goes to recycle folder)
+    undo                          - undo the last delete or move
+    trash / recycle               - list what's in the recycle folder
+    empty trash                   - delete the recycle folder's contents for good
     tree / file tree              - show directory tree
 
     FILE VIEWING
@@ -269,7 +354,11 @@ def help():
 
     MISC
     calc                          - basic calculator
-    log / history                 - show command history
+    log / history                 - show command history (kept between sessions)
+    alias NAME = COMMAND          - make your own command, e.g. alias ll = ls
+    unalias NAME                  - remove one of your commands
+    aliases                       - list your commands
+    TAB                           - complete a command or file name
     !! / last command             - repeat last command
     yes / repeat / loop           - repeat input forever
     help / sos / save me          - show this menu
@@ -357,6 +446,55 @@ def calc():
         print('invalid input')
         return
     print(f'Answer is {ans}')
+#your own commands, saved between sessions
+
+def load_aliases():
+    try:
+        return json.loads(ALIAS_FILE.read_text(encoding='utf-8'))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_aliases():
+    ALIAS_FILE.write_text(json.dumps(aliases, indent=2), encoding='utf-8')
+
+
+def alias(*words):
+    line = ' '.join(words)
+    if '=' not in line:
+        print("Use it like this: alias ll = ls")
+        return
+    name, target = (part.strip() for part in line.split('=', 1))
+    if not name or not target:
+        print("Use it like this: alias ll = ls")
+        return
+    if name.lower() in commands:
+        print(f"'{name}' is already a built-in command.")
+        return
+    aliases[name.lower()] = target
+    save_aliases()
+    print(f"'{name}' now runs: {target}")
+
+
+def unalias(name=None):
+    if name is None:
+        name = input("Which one ?")
+    if aliases.pop(name.lower(), None) is None:
+        print(f"No command called '{name}'.")
+        return
+    save_aliases()
+    print(f"Removed '{name}'.")
+
+
+def list_aliases():
+    if not aliases:
+        print("You haven't made any. Try: alias ll = ls")
+    for name, target in sorted(aliases.items()):
+        print(f"{name:<15} -> {target}")
+
+
+aliases = load_aliases()
+
 #Command dictionary
 commands = {
 #File managment
@@ -450,37 +588,130 @@ commands = {
     'shell': raw,
     'terminal': raw,
 	'calc': calc,
+	'undo': undo,
+	'trash': trash,
+	'recycle': trash,
+	'empty trash': empty_trash,
+	'alias': alias,
+	'unalias': unalias,
+	'aliases': list_aliases,
 }
 
 
-history = [ ]
-while True:
-    print(os.getcwd())
-    command = input(f"{getpass.getuser()}@{platform.node()} - ")
+#tab completion: command names first, then file names
 
-    if command.lower() == 'exit':
-        print("Exiting the program. Goodbye!")
-        break
+def complete(text, state):
+    line = readline.get_line_buffer()
+    before = line[:readline.get_begidx()].lower()
+    # Next word of any command (or alias) whose name starts with what's typed so far.
+    options = set()
+    for name in list(commands) + list(aliases):
+        if name.startswith(before) and len(name) > len(before):
+            word = name[len(before):].split(' ')[0]
+            if word.startswith(text.lower()):
+                options.add(word)
+    # After a command, complete file and folder names.
+    if before.strip():
+        folder, _, partial = text.rpartition(os.sep)
+        try:
+            entries = os.listdir(os.path.expanduser(folder) or '.')
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.startswith(partial):
+                full = os.path.join(folder, entry) if folder else entry
+                options.add(full + (os.sep if os.path.isdir(os.path.expanduser(full)) else ''))
+    options = sorted(options)
+    return options[state] if state < len(options) else None
 
+
+def setup_readline():
+    if readline is None:
+        return
+    try:
+        readline.read_history_file(HISTORY_FILE)
+    except (FileNotFoundError, OSError):
+        pass
+    readline.set_history_length(1000)
+    readline.set_completer(complete)
+    readline.set_completer_delims(' \t')
+    if 'libedit' in (readline.__doc__ or ''):
+        readline.parse_and_bind('bind ^I rl_complete')  # macOS
+    else:
+        readline.parse_and_bind('tab: complete')
+
+
+def save_history():
+    if readline is not None:
+        try:
+            readline.write_history_file(HISTORY_FILE)
+        except OSError:
+            pass
+
+
+def run(command):
+    """Run one line: an alias, a built-in command, or say it wasn't recognised."""
     try:
         parts = shlex.split(command)
     except ValueError:
         print("Invalid input.")
-        continue
-
+        return
     if not parts:
-        continue
+        return
 
-    history.append(command)
+    first = parts[0].lower()
+    if first in aliases:
+        run(aliases[first] + ' ' + ' '.join(shlex.quote(p) for p in parts[1:]))
+        return
 
     # check longest match first
-    matched = False
     for i in range(len(parts), 0, -1):
         candidate = ' '.join(parts[:i]).lower()
         if candidate in commands:
-            commands[candidate](*parts[i:])
-            matched = True
-            break
+            try:
+                commands[candidate](*parts[i:])
+            except KeyboardInterrupt:
+                print("\nStopped.")
+            except TypeError:
+                print(f"'{candidate}' doesn't take that many words. Type 'help' to see how it's used.")
+            except Exception as e:  # one broken command shouldn't close the whole shell
+                print(f"That didn't work: {e}")
+            return
 
-    if not matched:
-        print("Command not recognized. Please try again.")
+    print("Command not recognized. Please try again.")
+
+
+history = []
+try:
+    history = HISTORY_FILE.read_text(encoding='utf-8').splitlines()[-1000:]
+except FileNotFoundError:
+    pass
+setup_readline()
+
+while True:
+    print(os.getcwd())
+    try:
+        command = input(f"{getpass.getuser()}@{platform.node()} - ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nExiting the program. Goodbye!")
+        break
+
+    if command.strip().lower() == 'exit':
+        print("Exiting the program. Goodbye!")
+        break
+
+    if not command.strip():
+        continue
+    history.append(command)
+    kept = readline.get_current_history_length() if readline else 0
+
+    run(command)
+
+    if readline is None:
+        with open(HISTORY_FILE, 'a', encoding='utf-8') as f:
+            f.write(command + '\n')
+    else:
+        # Answers typed into prompts (y/n, numbers) aren't commands: keep them out of the up-arrow history.
+        while readline.get_current_history_length() > kept:
+            readline.remove_history_item(readline.get_current_history_length() - 1)
+        save_history()
