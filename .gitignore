@@ -11,3 +11,5 @@ sims.json
 sims.csv
 asteroid_rush_highscore.txt
 .DS_Store
+sim-backups/
+sims-settings.json

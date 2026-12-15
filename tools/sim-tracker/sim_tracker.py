@@ -1,4 +1,5 @@
-import csv, json, os, re, sys, threading, time
+"""SIM Tracker 1.1: expiry reminders, monthly summary, CSV import, backup/restore, window mode."""
+import argparse, csv, json, os, re, shutil, subprocess, sys, threading, time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import date, datetime
@@ -20,7 +21,11 @@ WIDTH = 68
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 LOGO = (" ┏━┓╻┏┳┓   ╺┳╸┏━┓┏━┓┏━╸╻┏ ┏━╸┏━┓", " ┗━┓┃┃┃┃    ┃ ┣┳┛┣━┫┃  ┣┻┓┣╸ ┣┳┛", " ┗━┛╹╹ ╹    ╹ ╹┗╸╹ ╹┗━╸╹ ╹┗━╸╹┗╸")
 LINE_TYPES = {getattr(PNT, n): n.replace("_", " ").title() for n in dir(PNT) if n.isupper() and isinstance(getattr(PNT, n), int)}
+VERSION = "1.1"
 DB_PATH = Path(sys.executable if getattr(sys, "frozen", False) else __file__).with_name("sims.json")
+BACKUP_DIR = DB_PATH.with_name("sim-backups")
+SETTINGS_PATH = DB_PATH.with_name("sims-settings.json")
+DEFAULT_SETTINGS = {"remind_days": 7, "low_balance": 1.0}
 def vlen(s):
     return len(ANSI.sub("", s))
 def pad(s, n):
@@ -170,6 +175,97 @@ class Store:
             w.writerow(["label", "network", "number", "iccid", "balance", "expiry", "data"])
             w.writerows([s.label, s.network, s.number, s.iccid, s.balance, s.expiry, s.data] for s in self.sims)
         return out
+    def import_csv(self, path):
+        """Add SIMs from a CSV like the one export writes. A row whose number is already saved updates that SIM."""
+        added = updated = 0
+        with Path(path).open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                number = (row.get("number") or "").strip()
+                if not number:
+                    continue
+                try:
+                    balance = float(row.get("balance") or 0)
+                except ValueError:
+                    balance = 0.0
+                fields = {"label": row.get("label") or "SIM", "network": row.get("network") or "", "iccid": row.get("iccid") or "",
+                          "balance": balance, "expiry": row.get("expiry") or "", "data": row.get("data") or ""}
+                existing = next((s for s in self.sims if s.number == number), None)
+                if existing:
+                    for k, v in fields.items():
+                        setattr(existing, k, v)
+                    updated += 1
+                else:
+                    self.sims.append(Sim(number=number, **fields))
+                    added += 1
+        self.save()
+        return added, updated
+    def backup(self):
+        BACKUP_DIR.mkdir(exist_ok=True)
+        stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+        out = BACKUP_DIR / f"sims-{stamp}.json"
+        n = 2
+        while out.exists():  # two backups in the same second get their own files
+            out = BACKUP_DIR / f"sims-{stamp}-{n}.json"
+            n += 1
+        if self.path.exists():
+            shutil.copy2(self.path, out)
+        else:
+            out.write_text("[]")
+        return out
+    def backups(self):
+        return sorted(BACKUP_DIR.glob("sims-*.json"), reverse=True) if BACKUP_DIR.exists() else []
+    def restore(self, backup_path):
+        chosen = Path(backup_path).read_text()  # read it before anything else touches the folder
+        safety = self.backup()  # the current data is backed up first, so a restore can be undone
+        self.path.write_text(chosen)
+        self.sims = [Sim(**x) for x in json.loads(chosen)]
+        return safety
+def load_settings():
+    try:
+        return {**DEFAULT_SETTINGS, **json.loads(SETTINGS_PATH.read_text())}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return dict(DEFAULT_SETTINGS)
+def save_settings(settings):
+    SETTINGS_PATH.write_text(json.dumps(settings, indent=2))
+def reminders(sims, settings):
+    """Plain-text warnings: SIMs expiring soon or already expired, and low balances."""
+    out = []
+    for s in sims:
+        d = s.days_left()
+        if d is not None and d < 0:
+            out.append(f"{s.label} ({s.number}) expired {-d} day(s) ago")
+        elif d is not None and d <= settings["remind_days"]:
+            out.append(f"{s.label} ({s.number}) expires in {d} day(s), on {s.expiry}")
+        if s.balance < settings["low_balance"]:
+            out.append(f"{s.label} ({s.number}) balance is low: {s.balance:.2f}")
+    return out
+def desktop_notify(title, body):
+    """Best-effort pop-up notification; quietly does nothing if the system has no way to show one."""
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["osascript", "-e", f'display notification {json.dumps(body)} with title {json.dumps(title)}'], timeout=10)
+        elif os.name == "nt":
+            ps = ("[reflection.assembly]::loadwithpartialname('System.Windows.Forms') | Out-Null;"
+                  "$n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information;"
+                  f"$n.Visible = $true; $n.ShowBalloonTip(10000, {json.dumps(title)}, {json.dumps(body)}, 'Info'); Start-Sleep 11")
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=30)
+        elif shutil.which("notify-send"):
+            subprocess.run(["notify-send", title, body], timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+def monthly(sims):
+    """{month: {label: (spent, topped_up)}} from every SIM's log."""
+    table = {}
+    for s in sims:
+        for e in s.log:
+            month = e["date"][:7]
+            spent, topped = table.setdefault(month, {}).get(s.label, (0.0, 0.0))
+            if e["type"] == "spend":
+                spent += e["amount"]
+            else:
+                topped += e["amount"]
+            table[month][s.label] = (spent, topped)
+    return dict(sorted(table.items(), reverse=True))
 def ask(label, default=""):
     hint = f" {DIM}[{default}]{RST}" if default else ""
     return input(f"{BLU}?{RST} {label}{hint} {CYN}›{RST} ").strip() or default
@@ -194,7 +290,9 @@ class App:
         self.actions = {
             "1": self.list_sims, "2": self.add, "3": lambda: self.move("top up"), "4": lambda: self.move("spend"),
             "5": self.details, "6": self.ussd, "7": self.quick_lookup, "8": self.export, "9": self.remove,
+            "s": self.summary, "i": self.import_csv, "b": self.backup, "r": self.restore, "w": self.window, "t": self.settings_menu,
         }
+        self.settings = load_settings()
     @property
     def sims(self):
         return self.store.sims
@@ -298,14 +396,65 @@ class App:
             self.store.save()
             notify("Removed", "ok")
     def alerts(self):
-        due = [s for s in self.sims if s.days_left() is not None and s.days_left() <= 7]
+        due = reminders(self.sims, self.settings)
         if due:
-            panel("ATTENTION", [f"{s.label} {DIM}{s.number}{RST}  {s.status()}" for s in due], YLW)
+            panel("ATTENTION", due, YLW)
+    def summary(self):
+        table = monthly(self.sims)
+        if not table:
+            return notify("No top-ups or spending recorded yet.", "warn")
+        rows = [f"{DIM}{'MONTH':<9}{'SIM':<16}{'SPENT':>12}{'TOPPED UP':>14}{RST}"]
+        for month, per_sim in list(table.items())[:12]:
+            total_spent = sum(v[0] for v in per_sim.values())
+            for label, (spent, topped) in sorted(per_sim.items()):
+                rows.append(f"{month:<9}{label[:15]:<16}{spent:>12.2f}{topped:>14.2f}")
+                month = ""
+            rows.append(f"{'':<9}{DIM}{'total':<16}{RST}{BOLD}{total_spent:>12.2f}{RST}")
+        panel("MONTHLY SUMMARY", rows, YLW)
+    def import_csv(self):
+        path = ask("CSV file to import", str(DB_PATH.with_name("sims.csv")))
+        if not Path(path).is_file():
+            return notify(f"No file at {path}", "err")
+        safety = self.store.backup()
+        try:
+            added, updated = self.store.import_csv(path)
+        except (OSError, csv.Error, KeyError) as e:
+            return notify(f"Couldn't read that CSV: {e}", "err")
+        notify(f"Imported: {added} new, {updated} updated. Backup of the old data: {safety.name}", "ok")
+    def backup(self):
+        with spinner("Backing up"):
+            out = self.store.backup()
+        notify(f"Saved {out}", "ok")
+    def restore(self):
+        files = self.store.backups()
+        if not files:
+            return notify("No backups yet. Use b to make one.", "warn")
+        panel("BACKUPS", [f"{i:<3}{f.name}  {DIM}{len(json.loads(f.read_text()))} SIM(s){RST}" for i, f in enumerate(files[:15], 1)], MAG)
+        try:
+            chosen = files[int(ask("Restore #")) - 1]
+        except (ValueError, IndexError):
+            return notify("Invalid selection", "err")
+        if ask(f"Replace your current SIMs with {chosen.name}? (y/n)", "n").lower() != "y":
+            return notify("Cancelled", "info")
+        safety = self.store.restore(chosen)
+        notify(f"Restored. Your previous data was saved as {safety.name}", "ok")
+    def settings_menu(self):
+        try:
+            self.settings["remind_days"] = int(ask("Warn how many days before expiry", str(self.settings["remind_days"])))
+            self.settings["low_balance"] = float(ask("Warn when balance is below", str(self.settings["low_balance"])))
+        except ValueError:
+            return notify("Numbers only", "err")
+        save_settings(self.settings)
+        notify("Saved", "ok")
+    def window(self):
+        open_window(self.store, self.settings)
     def menu(self):
         panel("MENU", [
             f"{CYN}1{RST} List       {CYN}2{RST} Add SIM     {CYN}3{RST} Top up",
             f"{CYN}4{RST} Spend      {CYN}5{RST} Details     {CYN}6{RST} Paste USSD",
-            f"{CYN}7{RST} Lookup     {CYN}8{RST} Export      {CYN}9{RST} Remove    {CYN}0{RST} Quit",
+            f"{CYN}7{RST} Lookup     {CYN}8{RST} Export      {CYN}9{RST} Remove",
+            f"{CYN}s{RST} Summary    {CYN}i{RST} Import CSV  {CYN}b{RST} Backup    {CYN}r{RST} Restore",
+            f"{CYN}t{RST} Reminders  {CYN}w{RST} Window      {CYN}0{RST} Quit",
         ], BLU)
     def run(self):
         banner()
@@ -315,12 +464,119 @@ class App:
         self.alerts()
         while True:
             self.menu()
-            choice = ask("Choose")
+            choice = ask("Choose").lower()
             if choice == "0":
                 return notify("Goodbye", "info")
             self.actions.get(choice, lambda: notify("Unknown option", "err"))()
-if __name__ == "__main__":
+def open_window(store, settings):
+    """A simple window version: the same SIMs and data file, with buttons instead of a menu."""
+    try:
+        import tkinter as tk
+        from tkinter import ttk, messagebox, simpledialog, filedialog
+    except ImportError:
+        return notify("This Python has no tkinter, so the window can't open.", "err")
+    root = tk.Tk()
+    root.title(f"SIM Tracker {VERSION}")
+    root.geometry("820x460")
+    cols = ("label", "network", "number", "balance", "expiry", "status")
+    tree = ttk.Treeview(root, columns=cols, show="headings", selectmode="browse")
+    for c, w in zip(cols, (110, 110, 160, 90, 100, 170)):
+        tree.heading(c, text=c.title())
+        tree.column(c, width=w, anchor="e" if c == "balance" else "w")
+    tree.pack(fill="both", expand=True, padx=8, pady=(8, 4))
+    note = tk.StringVar()
+    ttk.Label(root, textvariable=note, foreground="#9a5b00").pack(fill="x", padx=8)
+    def plain_status(sim):
+        d = sim.days_left()
+        return "no expiry" if d is None else (f"expired {-d}d ago" if d < 0 else f"{d}d left")
+    def refresh():
+        tree.delete(*tree.get_children())
+        for i, sim in enumerate(store.sims):
+            tree.insert("", "end", iid=str(i), values=(sim.label, sim.network, sim.number, f"{sim.balance:.2f}", sim.expiry or "-", plain_status(sim)))
+        due = reminders(store.sims, settings)
+        note.set(("Attention: " + "; ".join(due)) if due else "")
+    def selected():
+        sel = tree.selection()
+        if not sel:
+            messagebox.showinfo("SIM Tracker", "Pick a SIM in the list first.")
+            return None
+        return store.sims[int(sel[0])]
+    def add():
+        number = simpledialog.askstring("Add SIM", "Phone number (+country code):", parent=root)
+        if not number:
+            return
+        info = lookup_number(number)
+        if "error" in info:
+            info = {}
+        label = simpledialog.askstring("Add SIM", "Label:", initialvalue="SIM", parent=root) or "SIM"
+        network = simpledialog.askstring("Add SIM", "Network:", initialvalue=info.get("carrier_original", ""), parent=root) or ""
+        balance = simpledialog.askfloat("Add SIM", "Starting balance:", initialvalue=0.0, parent=root) or 0.0
+        expiry = simpledialog.askstring("Add SIM", "Expiry (YYYY-MM-DD, blank for none):", parent=root) or ""
+        try:
+            expiry = datetime.strptime(expiry, "%Y-%m-%d").date().isoformat() if expiry else ""
+        except ValueError:
+            messagebox.showwarning("SIM Tracker", "Expiry ignored: use YYYY-MM-DD.")
+            expiry = ""
+        store.sims.append(Sim(label=label, network=network, number=info.get("e164", number), balance=balance, expiry=expiry, lookup=info))
+        store.save()
+        refresh()
+    def money(kind):
+        sim = selected()
+        if not sim:
+            return
+        amount = simpledialog.askfloat(kind.title(), f"Amount to {kind}:", parent=root)
+        if amount is None:
+            return
+        sim.balance += amount if kind == "top up" else -amount
+        sim.log.append({"date": date.today().isoformat(), "type": kind, "amount": amount})
+        store.save()
+        refresh()
+    def remove():
+        sim = selected()
+        if sim and messagebox.askyesno("Remove", f"Delete {sim.label}?"):
+            store.sims.remove(sim)
+            store.save()
+            refresh()
+    def summary():
+        table = monthly(store.sims)
+        lines = [f"{m}: " + ", ".join(f"{k} spent {v[0]:.2f}" for k, v in sorted(per.items())) for m, per in list(table.items())[:12]]
+        messagebox.showinfo("Monthly summary", "\n".join(lines) or "No top-ups or spending recorded yet.")
+    def do_import():
+        path = filedialog.askopenfilename(filetypes=[("CSV", "*.csv")])
+        if path:
+            store.backup()
+            added, updated = store.import_csv(path)
+            refresh()
+            messagebox.showinfo("Import", f"{added} new, {updated} updated.")
+    def do_backup():
+        messagebox.showinfo("Backup", f"Saved {store.backup().name}")
+    bar = ttk.Frame(root)
+    bar.pack(fill="x", padx=8, pady=8)
+    for text, cmd in (("Add", add), ("Top up", lambda: money("top up")), ("Spend", lambda: money("spend")), ("Remove", remove),
+                      ("Summary", summary), ("Import CSV", do_import), ("Export CSV", lambda: messagebox.showinfo("Export", f"Saved {store.export_csv()}")),
+                      ("Backup", do_backup)):
+        ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=(0, 6))
+    refresh()
+    root.mainloop()
+def main():
+    parser = argparse.ArgumentParser(description="Track prepaid SIM cards.")
+    parser.add_argument("--window", action="store_true", help="open the window version")
+    parser.add_argument("--check", action="store_true", help="print reminders (and show a pop-up) then exit; for scheduled runs")
+    parser.add_argument("--version", action="version", version=f"SIM Tracker {VERSION}")
+    args = parser.parse_args()
+    if args.check:
+        due = reminders(Store(DB_PATH).sims, load_settings())
+        for line in due:
+            print(line)
+        if due:
+            desktop_notify("SIM Tracker", "\n".join(due[:5]))
+        sys.exit(1 if due else 0)
+    if args.window:
+        open_window(Store(DB_PATH), load_settings())
+        return
     try:
         App().run()
     except (KeyboardInterrupt, EOFError):
         print()
+if __name__ == "__main__":
+    main()
