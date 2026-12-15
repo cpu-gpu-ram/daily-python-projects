@@ -18,7 +18,7 @@ You can open between 1 and 50 windows. Windows land in random spots on the scree
 
 ## Windows .exe
 
-No Python needed. Download `fu10.exe` from the project's releases and double-click it; it asks how many windows. The .exe is built automatically by GitHub Actions whenever a tag starting with `fu10-v` is pushed (for example `fu10-v1.2`).
+No Python needed. Download `fu10.exe` from the project's releases and double-click it; it asks how many windows. The .exe is built by the "Windows exe" GitHub Action: push a tag like `fu10-v1.2`, or run it from the Actions tab and pick fu10.
 
 ## How it works
 
